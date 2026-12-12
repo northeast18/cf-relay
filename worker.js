@@ -1,6 +1,6 @@
 import { same, splitCsv, verifyGithub, verifyInbound } from "./src/crypto.js";
 import { safeJsonParse, parseGithubEvent, parseCustomEvent, formatEventText } from "./src/sources.js";
-import { dispatchToChannels } from "./src/channels.js";
+import { CHANNEL_DEFS, dispatchToChannels, listDbChannels, testChannelById } from "./src/channels.js";
 import { loginPage, dashboardPage } from "./src/ui.js";
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB (GitHub push/workflow payloads can exceed 64 KB)
@@ -189,6 +189,88 @@ export default {
           .run();
       }
       return new Response(null, { status: 303, headers: { location: "/" } });
+    }
+
+    // Channel management APIs
+    if (pathname === "/api/channels" && req.method === "GET") {
+      return json({ defs: CHANNEL_DEFS, items: await listDbChannels(env) });
+    }
+
+    if (pathname === "/api/channels" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (!body || !CHANNEL_DEFS[body.type]) return json({ error: "无效的渠道类型" }, 400);
+      const def = CHANNEL_DEFS[body.type];
+      const name = String(body.name || def.label).trim().slice(0, 60);
+      const enabled = body.enabled === false ? 0 : 1;
+      const sources = String(body.sources || "*").trim() || "*";
+      const cfg = {};
+      const sec = {};
+      for (const f of def.fields) {
+        const val = String(body.values?.[f.key] ?? "").trim();
+        if (f.type === "secret") {
+          if (val) sec[f.key] = val;
+        } else {
+          if (val) cfg[f.key] = val;
+        }
+      }
+      const now = Date.now();
+      const res = await env.DB.prepare(
+        "INSERT INTO channels (type,name,enabled,sources,config,secrets,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)"
+      )
+        .bind(body.type, name, enabled, sources, JSON.stringify(cfg), JSON.stringify(sec), now, now)
+        .run();
+      return json({ ok: true, id: res.meta?.last_row_id });
+    }
+
+    const chMatch = pathname.match(/^\/api\/channels\/(\d+)$/);
+    if (chMatch && req.method === "PUT") {
+      const id = Number(chMatch[1]);
+      const existing = await env.DB.prepare("SELECT * FROM channels WHERE id=?").bind(id).first();
+      if (!existing) return json({ error: "渠道不存在" }, 404);
+      const body = await req.json().catch(() => null);
+      if (!body) return json({ error: "无效请求体" }, 400);
+      const type = CHANNEL_DEFS[body.type] ? body.type : existing.type;
+      const def = CHANNEL_DEFS[type];
+      const name = String(body.name || existing.name).trim().slice(0, 60);
+      const enabled = body.enabled === false ? 0 : 1;
+      const sources = String(body.sources || "*").trim() || "*";
+      const oldSec = type === existing.type ? JSON.parse(existing.secrets || "{}") : {};
+      const clearList = Array.isArray(body.clearSecrets) ? body.clearSecrets : [];
+      const cfg = {};
+      const sec = {};
+      for (const f of def.fields) {
+        const val = String(body.values?.[f.key] ?? "").trim();
+        if (f.type === "secret") {
+          if (clearList.includes(f.key)) {
+            // cleared
+          } else if (val) {
+            sec[f.key] = val;
+          } else if (oldSec[f.key]) {
+            sec[f.key] = oldSec[f.key];
+          }
+        } else {
+          if (val) cfg[f.key] = val;
+        }
+      }
+      await env.DB.prepare(
+        "UPDATE channels SET type=?,name=?,enabled=?,sources=?,config=?,secrets=?,updated_at=? WHERE id=?"
+      )
+        .bind(type, name, enabled, sources, JSON.stringify(cfg), JSON.stringify(sec), Date.now(), id)
+        .run();
+      return json({ ok: true });
+    }
+
+    if (chMatch && req.method === "DELETE") {
+      await env.DB.prepare("DELETE FROM channels WHERE id=?").bind(Number(chMatch[1])).run();
+      return json({ ok: true });
+    }
+
+    const chTestMatch = pathname.match(/^\/api\/channels\/(\d+)\/test$/);
+    if (chTestMatch && req.method === "POST") {
+      const ev = { kind: "测试", level: "info", title: "单渠道连通性测试", text: "收到这条消息说明该渠道配置正常。" };
+      const formatted = formatEventText("test", ev);
+      const r = await testChannelById(env, Number(chTestMatch[1]), { source: "test", ...ev, formatted });
+      return json(r, r.ok ? 200 : 400);
     }
 
     return new Response("not found", { status: 404 });

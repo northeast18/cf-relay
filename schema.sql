@@ -13,5 +13,18 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_source ON events(source, ts);
 
+-- 网页后台配置的推送渠道（支持同类型多实例、按来源过滤、凭据独立存储）
+CREATE TABLE IF NOT EXISTS channels (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  name TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  sources TEXT NOT NULL DEFAULT '*',
+  config TEXT NOT NULL DEFAULT '{}',
+  secrets TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 -- 演示用「模拟飞书群」收到的消息（真用飞书时不需要这张表）
 CREATE TABLE IF NOT EXISTS mock_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, text TEXT, signed INTEGER);

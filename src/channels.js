@@ -32,17 +32,78 @@ async function getCachedToken(cacheKey, fetcher) {
   return token;
 }
 
+// ---------------- Channel Definitions (shared by backend & web modal) ----------------
+
+export const CHANNEL_DEFS = {
+  telegram: {
+    label: "Telegram Bot",
+    fields: [
+      { key: "chat_id", label: "Chat ID", type: "text", required: true, placeholder: "例如：-1001234567890 或 123456789" },
+      { key: "bot_token", label: "Bot Token", type: "secret", required: true, placeholder: "例如：123456:ABC-DEF..." },
+      { key: "api_base", label: "API 地址（可选）", type: "url", required: false, placeholder: "默认 https://api.telegram.org" },
+    ],
+  },
+  feishu: {
+    label: "飞书机器人",
+    fields: [
+      { key: "webhook", label: "Webhook 地址", type: "url", required: true, placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/..." },
+      { key: "secret", label: "签名校验密钥（可选）", type: "secret", required: false, placeholder: "开启飞书签名校验时填写" },
+    ],
+  },
+  wecom_bot: {
+    label: "企业微信群机器人",
+    fields: [
+      { key: "webhook", label: "Webhook 地址", type: "url", required: true, placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." },
+    ],
+  },
+  wecom_app: {
+    label: "企业微信自建应用",
+    fields: [
+      { key: "corpid", label: "企业 ID (CorpID)", type: "text", required: true, placeholder: "ww..." },
+      { key: "agentid", label: "应用 AgentId", type: "text", required: true, placeholder: "例如：1000002" },
+      { key: "touser", label: "接收人 UserID（可选）", type: "text", required: false, placeholder: "默认 @all，多人用 | 分隔" },
+      { key: "corpsecret", label: "应用 Secret", type: "secret", required: true, placeholder: "自建应用 Secret" },
+    ],
+  },
+  qq_bot: {
+    label: "QQ 机器人 (OneBot v11)",
+    fields: [
+      { key: "url", label: "OneBot HTTP 地址", type: "url", required: true, placeholder: "https://qqbot.example.com 或 /send_group_msg" },
+      { key: "group_id", label: "QQ 群号（与 QQ 号二选一）", type: "text", required: false, placeholder: "群消息填写群号" },
+      { key: "user_id", label: "私聊 QQ 号（与群号二选一）", type: "text", required: false, placeholder: "私聊消息填写 QQ 号" },
+      { key: "token", label: "Access Token（可选）", type: "secret", required: false, placeholder: "OneBot HTTP Bearer Token" },
+    ],
+  },
+  wechat_test: {
+    label: "微信个人测试号",
+    fields: [
+      { key: "appid", label: "AppID", type: "text", required: true, placeholder: "wx..." },
+      { key: "template_id", label: "模板 ID", type: "text", required: true, placeholder: "模板需含 title / source / content / time" },
+      { key: "openid", label: "接收者 OpenID", type: "text", required: true, placeholder: "关注测试号后的微信号 OpenID" },
+      { key: "secret", label: "AppSecret", type: "secret", required: true, placeholder: "测试号 AppSecret" },
+    ],
+  },
+  email: {
+    label: "邮箱 (Resend / HTTP API)",
+    fields: [
+      { key: "from", label: "发件人", type: "text", required: true, placeholder: "Relay <notify@yourdomain.com>" },
+      { key: "to", label: "收件人（多个逗号分隔）", type: "text", required: true, placeholder: "you@example.com" },
+      { key: "api_key", label: "API Key", type: "secret", required: true, placeholder: "re_..." },
+      { key: "api_url", label: "API 地址（可选）", type: "url", required: false, placeholder: "默认 https://api.resend.com/emails" },
+    ],
+  },
+};
+
 // ---------------- Channel Senders ----------------
 
-async function sendFeishu(env, msg) {
-  const url = env.FEISHU_WEBHOOK || (env.WEBHOOK_URL?.includes("/open-apis/bot/v2/hook/") ? env.WEBHOOK_URL : "");
-  if (!url) return null;
+async function sendFeishu(cfg, msg) {
+  if (!cfg.webhook) return "缺少 Webhook 地址";
   let body = { msg_type: "text", content: { text: msg.formatted } };
-  if (env.FEISHU_SECRET) {
+  if (cfg.secret) {
     const ts = Math.floor(Date.now() / 1000);
-    body = { timestamp: String(ts), sign: b64(await hmac(`${ts}\n${env.FEISHU_SECRET}`, "")), ...body };
+    body = { timestamp: String(ts), sign: b64(await hmac(`${ts}\n${cfg.secret}`, "")), ...body };
   }
-  const r = await fetchWithRetry(url, {
+  const r = await fetchWithRetry(cfg.webhook, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -57,12 +118,8 @@ async function sendFeishu(env, msg) {
   }
 }
 
-async function sendWecomBot(env, msg) {
-  const url =
-    env.WECOM_BOT_WEBHOOK ||
-    (env.WEBHOOK_URL && !env.WEBHOOK_URL.includes("/open-apis/bot/v2/hook/") ? env.WEBHOOK_URL : "");
-  if (!url) return null;
-
+async function sendWecomBot(cfg, msg) {
+  if (!cfg.webhook) return "缺少 Webhook 地址";
   const src = SOURCE_NAMES[msg.source] || msg.source;
   const icon = LEVEL_EMOJI[msg.level] || "ℹ️";
   const md = [
@@ -73,7 +130,7 @@ async function sendWecomBot(env, msg) {
     .filter(Boolean)
     .join("\n");
 
-  const r = await fetchWithRetry(url, {
+  const r = await fetchWithRetry(cfg.webhook, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ msgtype: "markdown", markdown: { content: md.slice(0, 4096) } }),
@@ -83,19 +140,20 @@ async function sendWecomBot(env, msg) {
   return d.errcode === 0 ? "OK" : `err ${d.errcode}: ${d.errmsg || ""}`.slice(0, 80);
 }
 
-async function sendWecomApp(env, msg) {
-  if (!env.WECOM_CORP_ID || !env.WECOM_CORP_SECRET || !env.WECOM_AGENT_ID) return null;
-  const token = await getCachedToken(`wecom:${env.WECOM_CORP_ID}:${env.WECOM_AGENT_ID}`, async () => {
-    const u = `https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=${encodeURIComponent(env.WECOM_CORP_ID)}&corpsecret=${encodeURIComponent(env.WECOM_CORP_SECRET)}`;
+async function sendWecomApp(cfg, msg) {
+  if (!cfg.corpid || !cfg.corpsecret || !cfg.agentid) return "缺少企微应用参数";
+  const cacheKey = `wecom:${cfg.corpid}:${cfg.agentid}`;
+  const token = await getCachedToken(cacheKey, async () => {
+    const u = `https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=${encodeURIComponent(cfg.corpid)}&corpsecret=${encodeURIComponent(cfg.corpsecret)}`;
     const d = await (await fetch(u)).json();
     if (!d.access_token) throw new Error(`gettoken err ${d.errcode}: ${d.errmsg}`);
     return { token: d.access_token, expiresIn: d.expires_in };
   });
 
   const payload = {
-    touser: env.WECOM_TO_USER || "@all",
+    touser: cfg.touser || "@all",
     msgtype: "text",
-    agentid: Number(env.WECOM_AGENT_ID),
+    agentid: Number(cfg.agentid),
     text: { content: msg.formatted.slice(0, 2048) },
   };
   const r = await fetchWithRetry(
@@ -103,24 +161,24 @@ async function sendWecomApp(env, msg) {
     { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }
   );
   const d = await r.json().catch(() => ({}));
-  if (d.errcode === 40014 || d.errcode === 42001) tokenCache.delete(`wecom:${env.WECOM_CORP_ID}:${env.WECOM_AGENT_ID}`);
+  if (d.errcode === 40014 || d.errcode === 42001) tokenCache.delete(cacheKey);
   return d.errcode === 0 ? "OK" : `err ${d.errcode || r.status}: ${d.errmsg || ""}`.slice(0, 80);
 }
 
-async function sendTelegram(env, msg) {
-  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return null;
-  const base = (env.TG_API_BASE || "https://api.telegram.org").replace(/\/+$/, "");
+async function sendTelegram(cfg, msg) {
+  if (!cfg.bot_token || !cfg.chat_id) return "缺少 Bot Token 或 Chat ID";
+  const base = (cfg.api_base || "https://api.telegram.org").replace(/\/+$/, "");
   const src = SOURCE_NAMES[msg.source] || msg.source;
   const icon = LEVEL_EMOJI[msg.level] || "ℹ️";
   const lines = [`${icon} <b>[${escHtml(src)}] ${escHtml(msg.title)}</b>`];
   if (msg.text) lines.push(escHtml(msg.text));
   if (msg.url) lines.push(`<a href="${escHtml(msg.url)}">查看详情</a>`);
 
-  const r = await fetchWithRetry(`${base}/bot${env.TG_BOT_TOKEN}/sendMessage`, {
+  const r = await fetchWithRetry(`${base}/bot${cfg.bot_token}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
-      chat_id: env.TG_CHAT_ID,
+      chat_id: cfg.chat_id,
       text: lines.join("\n").slice(0, 4096),
       parse_mode: "HTML",
       disable_web_page_preview: true,
@@ -130,19 +188,19 @@ async function sendTelegram(env, msg) {
   return d.ok ? "OK" : `HTTP ${r.status} ${d.description || ""}`.slice(0, 80);
 }
 
-async function sendQQBot(env, msg) {
-  if (!env.QQ_BOT_URL) return null;
-  const rawUrl = env.QQ_BOT_URL.replace(/\/+$/, "");
-  const isGroup = Boolean(env.QQ_GROUP_ID);
+async function sendQQBot(cfg, msg) {
+  if (!cfg.url) return "缺少 OneBot HTTP 地址";
+  const rawUrl = cfg.url.replace(/\/+$/, "");
+  const isGroup = Boolean(cfg.group_id);
   const isFullEndpoint = /\/send_(group|private)_msg$/.test(rawUrl);
   const url = isFullEndpoint ? rawUrl : `${rawUrl}/${isGroup ? "send_group_msg" : "send_private_msg"}`;
 
   const body = { message: msg.formatted.slice(0, 3000) };
-  if (env.QQ_GROUP_ID) body.group_id = Number(env.QQ_GROUP_ID) || env.QQ_GROUP_ID;
-  if (env.QQ_USER_ID) body.user_id = Number(env.QQ_USER_ID) || env.QQ_USER_ID;
+  if (cfg.group_id) body.group_id = Number(cfg.group_id) || cfg.group_id;
+  if (cfg.user_id) body.user_id = Number(cfg.user_id) || cfg.user_id;
 
   const headers = { "content-type": "application/json" };
-  if (env.QQ_BOT_TOKEN) headers.authorization = `Bearer ${env.QQ_BOT_TOKEN}`;
+  if (cfg.token) headers.authorization = `Bearer ${cfg.token}`;
 
   const r = await fetchWithRetry(url, { method: "POST", headers, body: JSON.stringify(body) });
   const d = await r.json().catch(() => ({}));
@@ -150,10 +208,11 @@ async function sendQQBot(env, msg) {
   return d.status === "ok" || d.retcode === 0 ? "OK" : `ret ${d.retcode}: ${d.message || d.wording || ""}`.slice(0, 80);
 }
 
-async function sendWechatTest(env, msg) {
-  if (!env.WX_TEST_APPID || !env.WX_TEST_SECRET || !env.WX_TEST_TEMPLATE_ID || !env.WX_TEST_OPENID) return null;
-  const token = await getCachedToken(`wxtest:${env.WX_TEST_APPID}`, async () => {
-    const u = `https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${encodeURIComponent(env.WX_TEST_APPID)}&secret=${encodeURIComponent(env.WX_TEST_SECRET)}`;
+async function sendWechatTest(cfg, msg) {
+  if (!cfg.appid || !cfg.secret || !cfg.template_id || !cfg.openid) return "缺少微信测试号参数";
+  const cacheKey = `wxtest:${cfg.appid}`;
+  const token = await getCachedToken(cacheKey, async () => {
+    const u = `https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${encodeURIComponent(cfg.appid)}&secret=${encodeURIComponent(cfg.secret)}`;
     const d = await (await fetch(u)).json();
     if (!d.access_token) throw new Error(`wx token err ${d.errcode}: ${d.errmsg}`);
     return { token: d.access_token, expiresIn: d.expires_in };
@@ -162,8 +221,8 @@ async function sendWechatTest(env, msg) {
   const timeStr = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 19).replace("T", " ");
   const src = SOURCE_NAMES[msg.source] || msg.source;
   const payload = {
-    touser: env.WX_TEST_OPENID,
-    template_id: env.WX_TEST_TEMPLATE_ID,
+    touser: cfg.openid,
+    template_id: cfg.template_id,
     url: msg.url || undefined,
     data: {
       title: { value: msg.title.slice(0, 60) },
@@ -177,88 +236,154 @@ async function sendWechatTest(env, msg) {
     { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }
   );
   const d = await r.json().catch(() => ({}));
-  if (d.errcode === 40001 || d.errcode === 42001) tokenCache.delete(`wxtest:${env.WX_TEST_APPID}`);
+  if (d.errcode === 40001 || d.errcode === 42001) tokenCache.delete(cacheKey);
   return d.errcode === 0 ? "OK" : `err ${d.errcode || r.status}: ${d.errmsg || ""}`.slice(0, 80);
 }
 
-async function sendEmail(env, msg) {
-  if (!env.EMAIL_API_KEY || !env.EMAIL_FROM || !env.EMAIL_TO) return null;
-  const endpoint = env.EMAIL_API_URL || "https://api.resend.com/emails";
-  const to = splitCsv(env.EMAIL_TO);
+async function sendEmail(cfg, msg) {
+  if (!cfg.api_key || !cfg.from || !cfg.to) return "缺少邮箱配置参数";
+  const endpoint = cfg.api_url || "https://api.resend.com/emails";
+  const to = splitCsv(cfg.to);
   const src = SOURCE_NAMES[msg.source] || msg.source;
   const subject = `[${src}] ${msg.title}`.slice(0, 120);
 
   const r = await fetchWithRetry(endpoint, {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${env.EMAIL_API_KEY}`,
-    },
-    body: JSON.stringify({
-      from: env.EMAIL_FROM,
-      to,
-      subject,
-      text: msg.formatted,
-    }),
+    headers: { "content-type": "application/json", authorization: `Bearer ${cfg.api_key}` },
+    body: JSON.stringify({ from: cfg.from, to, subject, text: msg.formatted }),
   });
   const txt = await r.text();
   return r.ok ? "OK" : `HTTP ${r.status} ${txt.slice(0, 80)}`;
 }
 
-// ---------------- Registry & Routing ----------------
-
-export const CHANNELS = {
-  feishu: { label: "飞书机器人", send: sendFeishu, configured: (e) => Boolean(e.FEISHU_WEBHOOK || e.WEBHOOK_URL?.includes("/open-apis/bot/v2/hook/")) },
-  wecom_bot: { label: "企微群机器人", send: sendWecomBot, configured: (e) => Boolean(e.WECOM_BOT_WEBHOOK || (e.WEBHOOK_URL && !e.WEBHOOK_URL.includes("/open-apis/bot/v2/hook/"))) },
-  wecom_app: { label: "企微自建应用", send: sendWecomApp, configured: (e) => Boolean(e.WECOM_CORP_ID && e.WECOM_CORP_SECRET && e.WECOM_AGENT_ID) },
-  telegram: { label: "Telegram", send: sendTelegram, configured: (e) => Boolean(e.TG_BOT_TOKEN && e.TG_CHAT_ID) },
-  qq_bot: { label: "QQ 机器人", send: sendQQBot, configured: (e) => Boolean(e.QQ_BOT_URL) },
-  wechat_test: { label: "微信测试号", send: sendWechatTest, configured: (e) => Boolean(e.WX_TEST_APPID && e.WX_TEST_SECRET && e.WX_TEST_TEMPLATE_ID && e.WX_TEST_OPENID) },
-  email: { label: "邮箱", send: sendEmail, configured: (e) => Boolean(e.EMAIL_API_KEY && e.EMAIL_FROM && e.EMAIL_TO) },
+const SENDERS = {
+  feishu: sendFeishu,
+  wecom_bot: sendWecomBot,
+  wecom_app: sendWecomApp,
+  telegram: sendTelegram,
+  qq_bot: sendQQBot,
+  wechat_test: sendWechatTest,
+  email: sendEmail,
 };
 
-export function getConfiguredChannels(env) {
-  return Object.entries(CHANNELS)
-    .filter(([, ch]) => ch.configured(env))
-    .map(([id, ch]) => ({ id, label: ch.label }));
+// ---------------- Env Fallback & DB Channels ----------------
+
+function getEnvFallbackTargets(env) {
+  const list = [];
+  const feishuUrl = env.FEISHU_WEBHOOK || (env.WEBHOOK_URL?.includes("/open-apis/bot/v2/hook/") ? env.WEBHOOK_URL : "");
+  if (feishuUrl) list.push({ type: "feishu", name: "飞书(Env)", cfg: { webhook: feishuUrl, secret: env.FEISHU_SECRET } });
+
+  const wecomUrl = env.WECOM_BOT_WEBHOOK || (env.WEBHOOK_URL && !env.WEBHOOK_URL.includes("/open-apis/bot/v2/hook/") ? env.WEBHOOK_URL : "");
+  if (wecomUrl) list.push({ type: "wecom_bot", name: "企微群(Env)", cfg: { webhook: wecomUrl } });
+
+  if (env.WECOM_CORP_ID && env.WECOM_CORP_SECRET && env.WECOM_AGENT_ID) {
+    list.push({ type: "wecom_app", name: "企微应用(Env)", cfg: { corpid: env.WECOM_CORP_ID, corpsecret: env.WECOM_CORP_SECRET, agentid: env.WECOM_AGENT_ID, touser: env.WECOM_TO_USER } });
+  }
+  if (env.TG_BOT_TOKEN && env.TG_CHAT_ID) {
+    list.push({ type: "telegram", name: "Telegram(Env)", cfg: { bot_token: env.TG_BOT_TOKEN, chat_id: env.TG_CHAT_ID, api_base: env.TG_API_BASE } });
+  }
+  if (env.QQ_BOT_URL) {
+    list.push({ type: "qq_bot", name: "QQ机器人(Env)", cfg: { url: env.QQ_BOT_URL, token: env.QQ_BOT_TOKEN, group_id: env.QQ_GROUP_ID, user_id: env.QQ_USER_ID } });
+  }
+  if (env.WX_TEST_APPID && env.WX_TEST_SECRET && env.WX_TEST_TEMPLATE_ID && env.WX_TEST_OPENID) {
+    list.push({ type: "wechat_test", name: "微信测试号(Env)", cfg: { appid: env.WX_TEST_APPID, secret: env.WX_TEST_SECRET, template_id: env.WX_TEST_TEMPLATE_ID, openid: env.WX_TEST_OPENID } });
+  }
+  if (env.EMAIL_API_KEY && env.EMAIL_FROM && env.EMAIL_TO) {
+    list.push({ type: "email", name: "邮箱(Env)", cfg: { api_key: env.EMAIL_API_KEY, from: env.EMAIL_FROM, to: env.EMAIL_TO, api_url: env.EMAIL_API_URL } });
+  }
+  return list;
 }
 
-/**
- * Parse ROUTES env var, e.g. "*:feishu,telegram;server:feishu,email;docker:qq_bot"
- * Falls back to all configured channels when ROUTES is unset or no rule matches.
- */
-export function resolveTargets(source, env) {
-  const configured = new Set(getConfiguredChannels(env).map((c) => c.id));
-  if (!env.ROUTES || !env.ROUTES.trim()) return [...configured];
+export async function listDbChannels(env) {
+  const { results } = await env.DB.prepare("SELECT * FROM channels ORDER BY id DESC").all();
+  return results.map((r) => {
+    const config = JSON.parse(r.config || "{}");
+    const secrets = JSON.parse(r.secrets || "{}");
+    const secretFlags = {};
+    for (const [k, v] of Object.entries(secrets)) {
+      if (v) secretFlags[k] = true;
+    }
+    return {
+      id: r.id,
+      type: r.type,
+      typeLabel: CHANNEL_DEFS[r.type]?.label || r.type,
+      name: r.name,
+      enabled: Boolean(r.enabled),
+      sources: r.sources || "*",
+      config,
+      secretFlags,
+    };
+  });
+}
 
-  const rules = new Map();
-  for (const part of env.ROUTES.split(";")) {
-    const [src, list] = part.split(":").map((s) => s?.trim());
-    if (src && list) rules.set(src, splitCsv(list));
+export async function testChannelById(env, id, msg) {
+  const row = await env.DB.prepare("SELECT * FROM channels WHERE id=?").bind(id).first();
+  if (!row) return { ok: false, result: "渠道不存在" };
+  const sender = SENDERS[row.type];
+  if (!sender) return { ok: false, result: "不支持的渠道类型" };
+  const cfg = { ...JSON.parse(row.config || "{}"), ...JSON.parse(row.secrets || "{}") };
+  try {
+    const res = await sender(cfg, msg);
+    return { ok: res === "OK", result: res };
+  } catch (e) {
+    return { ok: false, result: `异常: ${e.message}`.slice(0, 80) };
   }
-  const picked = rules.get(source) || rules.get("*");
-  if (!picked) return [...configured];
-  return picked.filter((id) => configured.has(id));
 }
 
 export async function dispatchToChannels(env, msg) {
-  const targets = resolveTargets(msg.source, env);
+  const targets = [];
+
+  // 1. Load enabled channels from D1
+  try {
+    const { results } = await env.DB.prepare("SELECT * FROM channels WHERE enabled=1").all();
+    for (const r of results) {
+      const scope = r.sources || "*";
+      if (msg.source !== "test" && scope !== "*" && !splitCsv(scope).includes(msg.source)) continue;
+      targets.push({
+        type: r.type,
+        name: r.name,
+        cfg: { ...JSON.parse(r.config || "{}"), ...JSON.parse(r.secrets || "{}") },
+      });
+    }
+  } catch {
+    // Ignore if channels table not yet migrated
+  }
+
+  // 2. Also include any Wrangler env-secret channels (optional ROUTES filter applies to env targets)
+  const envTargets = getEnvFallbackTargets(env);
+  if (envTargets.length) {
+    let allowedIds = null;
+    if (env.ROUTES && env.ROUTES.trim() && msg.source !== "test") {
+      const rules = new Map();
+      for (const part of env.ROUTES.split(";")) {
+        const [src, list] = part.split(":").map((s) => s?.trim());
+        if (src && list) rules.set(src, splitCsv(list));
+      }
+      allowedIds = rules.get(msg.source) || rules.get("*") || null;
+    }
+    for (const t of envTargets) {
+      if (!allowedIds || allowedIds.includes(t.type)) targets.push(t);
+    }
+  }
+
   if (targets.length === 0) {
-    return { allOk: false, summary: "未配置任何可用的推送渠道" };
+    return { allOk: false, summary: "未配置或未启用任何匹配的推送渠道" };
   }
 
   const results = await Promise.all(
-    targets.map(async (id) => {
+    targets.map(async (t) => {
+      const sender = SENDERS[t.type];
+      if (!sender) return { label: t.name, res: "未知类型" };
       try {
-        const res = await CHANNELS[id].send(env, msg);
-        return { id, res: res || "未配置" };
+        const res = await sender(t.cfg, msg);
+        return { label: t.name, res: res || "未配置" };
       } catch (e) {
-        return { id, res: `异常: ${e.message}`.slice(0, 80) };
+        return { label: t.name, res: `异常: ${e.message}`.slice(0, 80) };
       }
     })
   );
 
   const allOk = results.every((r) => r.res === "OK");
-  const summary = results.map((r) => `${r.id}:${r.res}`).join(" | ");
+  const summary = results.map((r) => `${r.label}:${r.res}`).join(" | ");
   return { allOk, summary };
 }
