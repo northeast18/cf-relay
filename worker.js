@@ -1,5 +1,5 @@
 import { same, splitCsv, verifyGithub, verifyInbound } from "./src/crypto.js";
-import { safeJsonParse, parseGithubEvent, parseCustomEvent, formatEventText } from "./src/sources.js";
+import { safeJsonParse, parseGithubEvent, parseCustomEvent, formatEventText, listDbSources } from "./src/sources.js";
 import { CHANNEL_DEFS, dispatchToChannels, listDbChannels, testChannelById, fetchWechatTemplates } from "./src/channels.js";
 import { loginPage, dashboardPage } from "./src/ui.js";
 
@@ -29,17 +29,22 @@ async function logEvent(env, { ts, source, kind, level, status, dedup, text, pus
   return res.meta?.last_row_id;
 }
 
-async function handleInbound(req, url, env, ctx, source) {
+async function handleInbound(req, url, env, ctx, source, sourceRow) {
   const body = await req.text();
   const now = Date.now();
   if (body.length > MAX_BODY_BYTES) return json({ error: "请求体过大" }, 413);
 
+  const adapter = sourceRow?.adapter || (source === "github" ? "github" : source);
+  const authMode = sourceRow?.auth_mode || (adapter === "github" ? "github_sig" : "");
+  const sourceSecret = sourceRow?.secret || "";
+  const sourceName = sourceRow?.name || "";
+
   let ev;
   let dedup = null;
 
-  if (source === "github") {
+  if (adapter === "github" || authMode === "github_sig") {
     const ghEvent = req.headers.get("x-github-event") || "?";
-    if (!(await verifyGithub(req, body, env))) {
+    if (!(await verifyGithub(req, body, env, sourceSecret))) {
       await logEvent(env, { ts: now, source, kind: ghEvent, level: "warn", status: "bad_sig", dedup: null, text: null, push: null });
       return json({ error: "签名不对" }, 401);
     }
@@ -56,7 +61,7 @@ async function handleInbound(req, url, env, ctx, source) {
     if (!parsed.ok) return json({ error: "无效的 JSON" }, 400);
     ev = parseGithubEvent(ghEvent, parsed.data);
   } else {
-    const auth = await verifyInbound(req, url, body, env);
+    const auth = await verifyInbound(req, url, body, env, { authMode, secret: sourceSecret });
     if (!auth.ok) {
       await logEvent(env, { ts: now, source, kind: "?", level: "warn", status: "bad_sig", dedup: null, text: auth.reason, push: null });
       return json({ error: auth.reason }, 401);
@@ -65,7 +70,7 @@ async function handleInbound(req, url, env, ctx, source) {
 
     const parsed = safeJsonParse(body);
     if (!parsed.ok) return json({ error: "无效的 JSON" }, 400);
-    ev = parseCustomEvent(source, parsed.data);
+    ev = parseCustomEvent(adapter, parsed.data);
   }
 
   if (dedup) {
@@ -73,7 +78,7 @@ async function handleInbound(req, url, env, ctx, source) {
     if (dup) return json({ ok: true, duplicate: true });
   }
 
-  const formatted = formatEventText(source, ev);
+  const formatted = formatEventText(source, ev, sourceName);
   const rowId = await logEvent(env, {
     ts: now,
     source,
@@ -114,9 +119,20 @@ export default {
     const m = pathname.match(/^\/in\/([a-z0-9_-]+)$/);
     if (m) {
       if (req.method !== "POST") return json({ error: "只收 POST" }, 405);
+      const slug = m[1];
+      let sourceRow = null;
+      try {
+        sourceRow = await env.DB.prepare("SELECT * FROM sources WHERE slug=?").bind(slug).first();
+      } catch {
+        sourceRow = null;
+      }
+      if (sourceRow) {
+        if (!sourceRow.enabled) return json({ error: "该来源已停用" }, 403);
+        return handleInbound(req, url, env, ctx, slug, sourceRow);
+      }
       const allowedSources = splitCsv(env.SOURCES || "github,website,server,docker");
-      if (!allowedSources.includes(m[1])) return json({ error: "没有这个来源" }, 404);
-      return handleInbound(req, url, env, ctx, m[1]);
+      if (!allowedSources.includes(slug)) return json({ error: "没有这个来源" }, 404);
+      return handleInbound(req, url, env, ctx, slug, null);
     }
 
     if (pathname === "/login" && req.method === "POST") {
@@ -283,6 +299,67 @@ export default {
       }
       const r = await fetchWechatTemplates(appid, secret);
       return json(r, r.ok ? 200 : 400);
+    }
+
+    // Source management APIs
+    if (pathname === "/api/sources" && req.method === "GET") {
+      return json({ items: await listDbSources(env) });
+    }
+
+    if (pathname === "/api/sources" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      const slug = String(body?.slug || "").trim().toLowerCase();
+      if (!/^[a-z0-9_-]{2,32}$/.test(slug)) return json({ error: "来源标识只能用 2-32 位小写字母、数字、- 或 _" }, 400);
+      const name = String(body?.name || slug).trim().slice(0, 40);
+      const adapter = String(body?.adapter || "generic").trim();
+      const authMode = String(body?.auth_mode || "token").trim();
+      const secret = String(body?.secret || "").trim();
+      const enabled = body?.enabled === false ? 0 : 1;
+      const now = Date.now();
+      try {
+        const res = await env.DB.prepare(
+          "INSERT INTO sources (slug,name,adapter,auth_mode,secret,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)"
+        )
+          .bind(slug, name, adapter, authMode, secret, enabled, now, now)
+          .run();
+        return json({ ok: true, id: res.meta?.last_row_id });
+      } catch {
+        return json({ error: `来源标识 ${slug} 已存在` }, 409);
+      }
+    }
+
+    const srcMatch = pathname.match(/^\/api\/sources\/(\d+)$/);
+    if (srcMatch && req.method === "PUT") {
+      const id = Number(srcMatch[1]);
+      const existing = await env.DB.prepare("SELECT * FROM sources WHERE id=?").bind(id).first();
+      if (!existing) return json({ error: "来源不存在" }, 404);
+      const body = await req.json().catch(() => null);
+      if (!body) return json({ error: "无效请求体" }, 400);
+      const slug = String(body.slug || existing.slug).trim().toLowerCase();
+      if (!/^[a-z0-9_-]{2,32}$/.test(slug)) return json({ error: "来源标识格式不对" }, 400);
+      const name = String(body.name || existing.name).trim().slice(0, 40);
+      const adapter = String(body.adapter || existing.adapter).trim();
+      const authMode = String(body.auth_mode || existing.auth_mode).trim();
+      const enabled = body.enabled === false ? 0 : 1;
+      let secret = existing.secret || "";
+      if (body.clearSecret) secret = "";
+      else if (body.secret && String(body.secret).trim()) secret = String(body.secret).trim();
+
+      try {
+        await env.DB.prepare(
+          "UPDATE sources SET slug=?,name=?,adapter=?,auth_mode=?,secret=?,enabled=?,updated_at=? WHERE id=?"
+        )
+          .bind(slug, name, adapter, authMode, secret, enabled, Date.now(), id)
+          .run();
+        return json({ ok: true });
+      } catch {
+        return json({ error: `来源标识 ${slug} 已存在` }, 409);
+      }
+    }
+
+    if (srcMatch && req.method === "DELETE") {
+      await env.DB.prepare("DELETE FROM sources WHERE id=?").bind(Number(srcMatch[1])).run();
+      return json({ ok: true });
     }
 
     return new Response("not found", { status: 404 });

@@ -32,31 +32,41 @@ export function splitCsv(val) {
 }
 
 /** Verify GitHub X-Hub-Signature-256 header. */
-export async function verifyGithub(req, body, env) {
+export async function verifyGithub(req, body, env, overrideSecret = "") {
   const sig = req.headers.get("x-hub-signature-256") || "";
-  if (!env.GITHUB_SECRET || !sig) return false;
-  const expected = "sha256=" + hex(await hmac(env.GITHUB_SECRET, body));
+  const secret = overrideSecret || env.GITHUB_SECRET;
+  if (!secret || !sig) return false;
+  const expected = "sha256=" + hex(await hmac(secret, body));
   return same(sig, expected);
 }
 
 /**
  * Verify non-GitHub inbound requests.
  * Supports:
- * 1) HMAC signature: x-relay-timestamp + x-relay-signature (using RELAY_SECRET)
- * 2) Static token: Authorization: Bearer <token> / x-relay-token / ?token=<token> (using RELAY_INBOUND_TOKEN)
+ * 1) authMode === "open": no credential required
+ * 2) HMAC signature: x-relay-timestamp + x-relay-signature (using per-source secret or RELAY_SECRET)
+ * 3) Static token: Authorization: Bearer <token> / x-relay-token / ?token=<token>
  */
-export async function verifyInbound(req, url, body, env) {
+export async function verifyInbound(req, url, body, env, opts = {}) {
+  const authMode = opts.authMode || "";
+  const reqId = req.headers.get("x-request-id") || req.headers.get("x-delivery-id") || "";
+
+  if (authMode === "open") {
+    return { ok: true, dedup: reqId ? `open:${reqId}` : null };
+  }
+
   const sig = req.headers.get("x-relay-signature") || "";
   const ts = req.headers.get("x-relay-timestamp") || "";
 
-  if (sig || ts) {
-    if (!env.RELAY_SECRET) return { ok: false, reason: "未配置 RELAY_SECRET" };
+  if (authMode === "hmac" || (!authMode && (sig || ts))) {
+    const hmacSecret = opts.secret || env.RELAY_SECRET;
+    if (!hmacSecret) return { ok: false, reason: "未配置 HMAC 密钥" };
     if (!/^\d{10}$/.test(ts)) return { ok: false, reason: "缺时间戳或格式不对" };
     const skew = Number(env.MAX_SKEW || 300);
     if (Math.abs(Date.now() / 1000 - Number(ts)) > skew) {
       return { ok: false, reason: "时间戳过期" };
     }
-    const expected = hex(await hmac(env.RELAY_SECRET, `${ts}.${body}`));
+    const expected = hex(await hmac(hmacSecret, `${ts}.${body}`));
     if (!same(sig, expected)) return { ok: false, reason: "签名不对" };
     return { ok: true, dedup: `sig:${sig}` };
   }
@@ -65,14 +75,14 @@ export async function verifyInbound(req, url, body, env) {
   const headerToken = (req.headers.get("x-relay-token") || "").trim();
   const queryToken = (url.searchParams.get("token") || "").trim();
   const token = bearer || headerToken || queryToken;
+  const expectedToken = opts.secret || env.RELAY_INBOUND_TOKEN;
 
-  if (!env.RELAY_INBOUND_TOKEN) {
-    return { ok: false, reason: "缺少签名或未配置 RELAY_INBOUND_TOKEN" };
+  if (!expectedToken) {
+    return { ok: false, reason: "未配置接入 Token" };
   }
-  if (!token || !same(token, env.RELAY_INBOUND_TOKEN)) {
+  if (!token || !same(token, expectedToken)) {
     return { ok: false, reason: "Token 不对" };
   }
 
-  const reqId = req.headers.get("x-request-id") || req.headers.get("x-delivery-id") || "";
   return { ok: true, dedup: reqId ? `tok:${reqId}` : null };
 }

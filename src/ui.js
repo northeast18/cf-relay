@@ -1,6 +1,21 @@
 import { splitCsv } from "./crypto.js";
-import { SOURCE_NAMES, LEVEL_EMOJI } from "./sources.js";
+import { SOURCE_NAMES, LEVEL_EMOJI, listDbSources } from "./sources.js";
 import { CHANNEL_DEFS, listDbChannels } from "./channels.js";
+
+const ADAPTER_LABELS = {
+  github: "GitHub",
+  website: "网站监控",
+  server: "服务器",
+  docker: "本地 Docker",
+  generic: "通用 JSON",
+};
+
+const AUTH_LABELS = {
+  github_sig: "GitHub 签名",
+  token: "静态 Token",
+  hmac: "HMAC 防重放",
+  open: "免鉴权",
+};
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -89,7 +104,20 @@ export async function dashboardPage(env, url) {
   const sql = `SELECT * FROM events ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY id DESC LIMIT 30`;
   const { results: evs } = await env.DB.prepare(sql).bind(...binds).all();
 
-  const sources = splitCsv(env.SOURCES || "github,website,server,docker");
+  let dbSources = await listDbSources(env);
+  if (!dbSources.length) {
+    dbSources = splitCsv(env.SOURCES || "github,website,server,docker").map((s, i) => ({
+      id: 0,
+      slug: s,
+      name: SOURCE_NAMES[s] || s,
+      adapter: s === "github" || s === "website" || s === "server" || s === "docker" ? s : "generic",
+      auth_mode: s === "github" ? "github_sig" : "token",
+      hasSecret: false,
+      enabled: true,
+    }));
+  }
+  const sourceNameMap = Object.fromEntries(dbSources.map((s) => [s.slug, s.name]));
+
   let dbChannels = [];
   try {
     dbChannels = await listDbChannels(env);
@@ -117,7 +145,7 @@ export async function dashboardPage(env, url) {
   } else {
     h += dbChannels
       .map((ch) => {
-        const scopes = ch.sources === "*" ? ["全部来源"] : splitCsv(ch.sources).map((s) => SOURCE_NAMES[s] || s);
+        const scopes = ch.sources === "*" ? ["全部来源"] : splitCsv(ch.sources).map((s) => sourceNameMap[s] || SOURCE_NAMES[s] || s);
         return `<div class="card">
           <div class="between">
             <div>
@@ -137,10 +165,37 @@ export async function dashboardPage(env, url) {
       .join("");
   }
 
-  h += `<div class="card s"><strong>收件接口：</strong>${sources.map((s) => `<span class="pill">${esc(SOURCE_NAMES[s] || s)} (/in/${esc(s)})</span>`).join("")}</div>`;
+  // Sources management section
+  const origin = url.origin;
+  h += `<div class="between" style="margin:20px 0 10px">
+    <h2 style="margin:0">监控来源 (${dbSources.length})</h2>
+    <button type="button" onclick="openSrcModal()">+ 添加监控来源</button>
+  </div>`;
+
+  h += dbSources
+    .map((s) => {
+      const hookUrl = `${origin}/in/${s.slug}`;
+      return `<div class="card">
+        <div class="between">
+          <div>
+            <strong>${esc(s.name)}</strong>
+            <span class="pill" style="margin-left:6px">${esc(ADAPTER_LABELS[s.adapter] || s.adapter)}</span>
+            <span class="pill">${esc(AUTH_LABELS[s.auth_mode] || s.auth_mode)}${s.hasSecret ? " · 独立密钥" : " · 全局密钥"}</span>
+            <span class="tag ${s.enabled ? "ok" : "mid"}">${s.enabled ? "已启用" : "已停用"}</span>
+          </div>
+          <div class="row">
+            <button type="button" class="sm ghost" onclick="copyText('${esc(hookUrl)}', '已复制接口地址')">复制地址</button>
+            ${s.id ? `<button type="button" class="sm ghost" onclick="editSrc(${s.id})">编辑</button>
+            <button type="button" class="sm danger" onclick="delSrc(${s.id}, '${esc(s.name)}')">删除</button>` : ""}
+          </div>
+        </div>
+        <div class="s" style="margin-top:6px">Webhook 地址：<code>${esc(hookUrl)}</code></div>
+      </div>`;
+    })
+    .join("");
 
   h += `<div class="card"><form class="row" method="get" action="/">
-    <select name="source"><option value="">全部来源</option>${sources.map((s) => `<option value="${esc(s)}"${fSource === s ? " selected" : ""}>${esc(SOURCE_NAMES[s] || s)}</option>`).join("")}</select>
+    <select name="source"><option value="">全部来源</option>${dbSources.map((s) => `<option value="${esc(s.slug)}"${fSource === s.slug ? " selected" : ""}>${esc(s.name)}</option>`).join("")}</select>
     <select name="status"><option value="">全部状态</option>${Object.entries(STATUS_META).map(([k, [lbl]]) => `<option value="${k}"${fStatus === k ? " selected" : ""}>${lbl}</option>`).join("")}</select>
     <button type="submit">筛选</button>
     <a href="/" class="s" style="text-decoration:none;padding:6px">重置</a>
@@ -160,7 +215,7 @@ export async function dashboardPage(env, url) {
         return `<div class="card">
           <div class="between">
             <div>
-              <span class="pill">${esc(SOURCE_NAMES[e.source] || e.source)}</span>
+              <span class="pill">${esc(sourceNameMap[e.source] || SOURCE_NAMES[e.source] || e.source)}</span>
               <span class="pill">${esc(e.kind || "-")}</span>
               <span class="tag ${cls}">${icon ? icon + " " : ""}${lbl}</span>
             </div>
@@ -219,10 +274,160 @@ export async function dashboardPage(env, url) {
       </form>
     </div>
   </div>
+  <!-- Source Add/Edit Modal -->
+  <div id="srcBackdrop" class="backdrop" onclick="if(event.target===this)closeSrcModal()">
+    <div class="modal">
+      <div class="modal-head">
+        <div class="modal-title" id="srcModalTitle">添加监控来源</div>
+        <button type="button" class="close-x" onclick="closeSrcModal()">✕</button>
+      </div>
+      <div class="s">每个来源都会生成独立的 <code>/in/&lt;标识&gt;</code> 接入地址。独立密钥留空时自动沿用全局密钥。</div>
+      <form id="srcForm" onsubmit="return saveSrc(event)">
+        <input type="hidden" id="srcId" value="">
+        <div class="param-grid" style="margin-top:12px">
+          <div class="field" style="margin:0">
+            <label>来源名称 <span style="color:#dc2626">*</span></label>
+            <input id="srcName" placeholder="例如：家里的 NAS" required>
+          </div>
+          <div class="field" style="margin:0">
+            <label>来源标识 (slug) <span style="color:#dc2626">*</span></label>
+            <input id="srcSlug" placeholder="仅小写字母/数字/-/_，如 nas" pattern="[a-z0-9_-]{2,32}" required>
+          </div>
+        </div>
+        <div class="param-grid" style="margin-top:12px">
+          <div class="field" style="margin:0">
+            <label>解析模板</label>
+            <select id="srcAdapter">
+              <option value="website">网站监控 (Uptime / 探针)</option>
+              <option value="server">服务器 (CPU / 内存 / 磁盘)</option>
+              <option value="docker">本地 Docker (容器 / Watchtower)</option>
+              <option value="github">GitHub Webhook</option>
+              <option value="generic">通用 JSON ({ kind, title, text })</option>
+            </select>
+          </div>
+          <div class="field" style="margin:0">
+            <label>鉴权方式</label>
+            <select id="srcAuth">
+              <option value="token">静态 Token (Header 或 ?token=)</option>
+              <option value="hmac">HMAC 防重放签名</option>
+              <option value="github_sig">GitHub 签名 (X-Hub-Signature-256)</option>
+              <option value="open">免鉴权（仅靠复杂路径）</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <div class="between" style="margin-bottom:6px">
+            <label style="margin:0">独立密钥 / Token（可选）</label>
+            <button type="button" class="sm ghost" onclick="genSrcSecret()">🎲 随机生成</button>
+          </div>
+          <div class="sec-wrap">
+            <input type="password" id="srcSecret" placeholder="留空表示沿用全局密钥">
+            <button type="button" class="eye-btn" onclick="toggleEye('srcSecret')">👁</button>
+          </div>
+          <label class="clear-lbl" id="srcClrWrap" style="display:none"><input type="checkbox" id="srcClearSecret"> 清除独立密钥（改回沿用全局密钥）</label>
+        </div>
+        <div class="field">
+          <label class="scope-item" style="display:inline-flex;background:transparent;padding:4px 0">
+            <input type="checkbox" id="srcEnabled" checked> 启用来源
+          </label>
+        </div>
+        <div class="row" style="justify-content:flex-end;margin-top:20px">
+          <button type="button" class="ghost" onclick="closeSrcModal()">取消</button>
+          <button type="submit" id="srcSaveBtn">保存来源</button>
+        </div>
+      </form>
+    </div>
+  </div>
   <script>
     const DEFS = ${JSON.stringify(CHANNEL_DEFS)};
     const ITEMS = ${JSON.stringify(dbChannels)};
-    const ALL_SOURCES = ${JSON.stringify(sources.map((s) => ({ id: s, label: SOURCE_NAMES[s] || s })))};
+    const SRC_ITEMS = ${JSON.stringify(dbSources)};
+    const ALL_SOURCES = SRC_ITEMS.map(s => ({ id: s.slug, label: s.name }));
+
+    function copyText(txt, okMsg) {
+      navigator.clipboard?.writeText(txt).then(() => toast(okMsg || '已复制')).catch(() => toast(txt));
+    }
+
+    function openSrcModal() {
+      document.getElementById('srcModalTitle').textContent = '添加监控来源';
+      document.getElementById('srcId').value = '';
+      document.getElementById('srcName').value = '';
+      document.getElementById('srcSlug').value = '';
+      document.getElementById('srcAdapter').value = 'website';
+      document.getElementById('srcAuth').value = 'token';
+      document.getElementById('srcSecret').value = '';
+      document.getElementById('srcSecret').placeholder = '留空表示沿用全局密钥';
+      document.getElementById('srcClrWrap').style.display = 'none';
+      document.getElementById('srcClearSecret').checked = false;
+      document.getElementById('srcEnabled').checked = true;
+      document.getElementById('srcBackdrop').classList.add('open');
+    }
+
+    function editSrc(id) {
+      const s = SRC_ITEMS.find(x => x.id === id);
+      if (!s) return;
+      document.getElementById('srcModalTitle').textContent = '编辑监控来源';
+      document.getElementById('srcId').value = String(id);
+      document.getElementById('srcName').value = s.name;
+      document.getElementById('srcSlug').value = s.slug;
+      document.getElementById('srcAdapter').value = s.adapter;
+      document.getElementById('srcAuth').value = s.auth_mode;
+      document.getElementById('srcSecret').value = '';
+      document.getElementById('srcSecret').placeholder = s.hasSecret ? '已保存独立密钥（留空保持不变）' : '留空表示沿用全局密钥';
+      document.getElementById('srcClrWrap').style.display = s.hasSecret ? 'inline-flex' : 'none';
+      document.getElementById('srcClearSecret').checked = false;
+      document.getElementById('srcEnabled').checked = s.enabled;
+      document.getElementById('srcBackdrop').classList.add('open');
+    }
+
+    function closeSrcModal() {
+      document.getElementById('srcBackdrop').classList.remove('open');
+    }
+
+    function genSrcSecret() {
+      const arr = new Uint8Array(16);
+      crypto.getRandomValues(arr);
+      const val = [...arr].map(b => b.toString(16).padStart(2, '0')).join('');
+      const inp = document.getElementById('srcSecret');
+      inp.value = val;
+      inp.type = 'text';
+    }
+
+    async function saveSrc(e) {
+      e.preventDefault();
+      const id = document.getElementById('srcId').value;
+      const payload = {
+        name: document.getElementById('srcName').value.trim(),
+        slug: document.getElementById('srcSlug').value.trim().toLowerCase(),
+        adapter: document.getElementById('srcAdapter').value,
+        auth_mode: document.getElementById('srcAuth').value,
+        secret: document.getElementById('srcSecret').value.trim(),
+        clearSecret: document.getElementById('srcClearSecret').checked,
+        enabled: document.getElementById('srcEnabled').checked,
+      };
+      const btn = document.getElementById('srcSaveBtn');
+      btn.disabled = true;
+      try {
+        const res = await fetch(id ? '/api/sources/' + id : '/api/sources', {
+          method: id ? 'PUT' : 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const d = await res.json();
+        if (!res.ok) { toast(d.error || '保存失败'); btn.disabled = false; return false; }
+        location.reload();
+      } catch (err) {
+        toast('网络错误：' + err.message);
+        btn.disabled = false;
+      }
+      return false;
+    }
+
+    async function delSrc(id, name) {
+      if (!confirm('确定删除监控来源「' + name + '」吗？')) return;
+      await fetch('/api/sources/' + id, { method: 'DELETE' });
+      location.reload();
+    }
 
     function toast(msg) {
       const el = document.getElementById('toast');

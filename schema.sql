@@ -26,5 +26,24 @@ CREATE TABLE IF NOT EXISTS channels (
   updated_at INTEGER NOT NULL
 );
 
+-- 网页后台配置的监控来源（/in/<slug>）
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  adapter TEXT NOT NULL DEFAULT 'generic',
+  auth_mode TEXT NOT NULL DEFAULT 'token',
+  secret TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO sources (slug, name, adapter, auth_mode, secret, enabled, created_at, updated_at) VALUES
+  ('github', 'GitHub', 'github', 'github_sig', '', 1, 0, 0),
+  ('website', '网站监控', 'website', 'token', '', 1, 0, 0),
+  ('server', '服务器', 'server', 'token', '', 1, 0, 0),
+  ('docker', '本地 Docker', 'docker', 'token', '', 1, 0, 0);
+
 -- 演示用「模拟飞书群」收到的消息（真用飞书时不需要这张表）
 CREATE TABLE IF NOT EXISTS mock_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, text TEXT, signed INTEGER);

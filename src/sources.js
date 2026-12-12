@@ -177,12 +177,29 @@ export function parseCustomEvent(source, p) {
   return { kind, level, title, text, url: p.url };
 }
 
-export function formatEventText(source, ev) {
-  const srcName = SOURCE_NAMES[source] || source;
+export function formatEventText(source, ev, customName = "") {
+  const srcName = customName || SOURCE_NAMES[source] || source;
   const icon = LEVEL_EMOJI[ev.level] || "ℹ️";
   const header = `${icon} [${srcName}] ${ev.title}`;
   const parts = [header];
   if (ev.text) parts.push(ev.text);
   if (ev.url) parts.push(`🔗 ${ev.url}`);
   return parts.join("\n").slice(0, 3500);
+}
+
+export async function listDbSources(env) {
+  try {
+    const { results } = await env.DB.prepare("SELECT * FROM sources ORDER BY id ASC").all();
+    return results.map((r) => ({
+      id: r.id,
+      slug: r.slug,
+      name: r.name,
+      adapter: r.adapter,
+      auth_mode: r.auth_mode,
+      hasSecret: Boolean(r.secret),
+      enabled: Boolean(r.enabled),
+    }));
+  } catch {
+    return [];
+  }
 }
