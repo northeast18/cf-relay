@@ -90,7 +90,7 @@ async function handleInbound(req, url, env, ctx, source, sourceRow) {
     push: "转发中…",
   });
 
-  const msg = { source, ...ev, formatted };
+  const msg = { source, ...ev, formatted, dashboardUrl: url.origin };
   ctx.waitUntil(
     dispatchToChannels(env, msg)
       .then(({ allOk, summary }) =>

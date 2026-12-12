@@ -243,12 +243,14 @@ export async function fetchWechatTemplates(appid, secret) {
       if (d.errcode === 40001 || d.errcode === 42001) tokenCache.delete(cacheKey);
       return { ok: false, error: `err ${d.errcode}: ${d.errmsg}` };
     }
-    const templates = (d.template_list || []).map((t) => ({
-      template_id: t.template_id,
-      title: t.title || "未命名模板",
-      content: t.content || "",
-      keys: extractTemplateKeys(t.content),
-    }));
+    const templates = (d.template_list || [])
+      .map((t) => ({
+        template_id: t.template_id,
+        title: t.title || "未命名模板",
+        content: t.content || "",
+        keys: extractTemplateKeys(t.content),
+      }))
+      .sort((a, b) => b.keys.length - a.keys.length);
     return { ok: true, templates };
   } catch (e) {
     return { ok: false, error: e.message };
@@ -276,16 +278,28 @@ function buildWechatTemplateData(keys, msg) {
   }
 
   const data = {};
+  const hasContentKey = keys.some((k) => k.toLowerCase().includes("content"));
   const fallbackPool = [titleText, src, bodyText, timeStr, msg.url || "来自 cf-relay"];
   keys.forEach((k, idx) => {
     const lk = k.toLowerCase();
     let val;
-    if (lk === "first" || lk.includes("title") || lk === "thing1") val = titleText;
-    else if (lk.includes("source") || lk === "keyword1") val = src;
-    else if (lk.includes("content") || lk.includes("msg") || lk.includes("detail") || lk === "keyword2" || lk === "thing2") val = bodyText;
-    else if (lk.includes("time") || lk.includes("date") || lk === "keyword3") val = timeStr;
-    else if (lk === "remark") val = msg.url || bodyText;
-    else val = fallbackPool[idx % fallbackPool.length];
+    if (keys.length === 1) {
+      val = `${titleText}\n${bodyText}`.trim();
+    } else if (lk === "first" || lk.includes("title") || lk === "thing1") {
+      val = titleText;
+    } else if (lk.includes("source") || lk === "keyword1") {
+      val = hasContentKey ? `${src} · ${msg.kind || msg.title}` : bodyText;
+    } else if (lk.includes("content") || lk.includes("msg") || lk.includes("detail") || lk === "thing2") {
+      val = bodyText;
+    } else if (lk === "keyword2") {
+      val = hasContentKey ? timeStr : bodyText;
+    } else if (lk.includes("time") || lk.includes("date") || lk === "keyword3") {
+      val = timeStr;
+    } else if (lk === "remark") {
+      val = msg.url ? `详情：${msg.url}` : `时间：${timeStr}`;
+    } else {
+      val = fallbackPool[idx % fallbackPool.length];
+    }
     data[k] = { value: String(val).slice(0, 180) };
   });
   return data;
@@ -321,7 +335,7 @@ async function sendWechatTest(cfg, msg) {
   const payload = {
     touser: cfg.openid,
     template_id: cfg.template_id,
-    url: msg.url || undefined,
+    url: msg.url || msg.dashboardUrl || undefined,
     data: buildWechatTemplateData(keys, msg),
   };
   const r = await fetchWithRetry(
