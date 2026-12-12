@@ -1,0 +1,17 @@
+-- 每条进来的通知都记一行：谁发的、验没验过、转没转、各渠道返回什么
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,            -- 收到的时间（毫秒）
+  source TEXT NOT NULL,           -- github / website / server / docker ...
+  kind TEXT,                      -- push / issues / alert / container ...
+  level TEXT DEFAULT 'info',      -- info / warn / error
+  status TEXT NOT NULL,           -- sent 全部成功 / partial 部分失败 / bad_sig 鉴权失败 / skip 忽略
+  dedup TEXT UNIQUE,              -- GitHub Delivery ID / 签名 / 请求 ID，防重放与去重
+  text TEXT,                      -- 格式化后的通知内容
+  push TEXT                       -- 各渠道推送结果汇总
+);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_events_source ON events(source, ts);
+
+-- 演示用「模拟飞书群」收到的消息（真用飞书时不需要这张表）
+CREATE TABLE IF NOT EXISTS mock_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, text TEXT, signed INTEGER);

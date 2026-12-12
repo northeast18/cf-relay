@@ -1,0 +1,28 @@
+name = "tangent-relay"
+main = "worker.js"
+compatibility_date = "2026-10-28"
+
+# 默认使用 workers.dev 域名；如需绑定自己的域名，取消下方 routes 注释并修改域名
+workers_dev = true
+# routes = [{ pattern = "relay.example.com", custom_domain = true }]
+
+# 每条通知的记录存在 D1（SQLite）
+[[d1_databases]]
+binding = "DB"
+database_name = "tangent-relay"
+database_id = "6d24fbb7-129e-4d54-8c7c-2ffdef3c4226"
+
+# 每天凌晨 3 点（UTC）自动清理超过 RETENTION_DAYS 天的历史记录
+[triggers]
+crons = ["0 3 * * *"]
+
+[vars]
+SOURCES = "github,website,server,docker"
+GITHUB_EVENTS = "ping,push,issues,pull_request,release,star,workflow_run"
+MAX_SKEW = "300"
+RETENTION_DAYS = "30"
+
+# 按来源路由到不同渠道（不配置则默认推送给所有已配置渠道）
+# 可选渠道ID: feishu, wecom_bot, wecom_app, telegram, qq_bot, wechat_test, email
+# 示例：默认推飞书和 TG；服务器告警额外发邮件；Docker 额外发 QQ 机器人
+# ROUTES = "*:feishu,telegram;server:feishu,telegram,email;docker:feishu,qq_bot"

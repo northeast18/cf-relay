@@ -1,0 +1,6 @@
+{
+  "name": "tangent-relay",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy" }
+}

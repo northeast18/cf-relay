@@ -1,0 +1,8 @@
+name = "tangent-feishu-mock"
+main = "worker.js"
+compatibility_date = "2026-10-28"
+routes = [{ pattern = "mock.example.com", custom_domain = true }]
+[[d1_databases]]
+binding = "DB"
+database_name = "tangent-relay"
+database_id = "换成 wrangler d1 create 打印的 database_id"
