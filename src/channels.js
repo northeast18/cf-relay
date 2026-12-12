@@ -93,6 +93,14 @@ export const CHANNEL_DEFS = {
       { key: "api_url", label: "API 地址（可选）", type: "url", required: false, placeholder: "默认 https://api.resend.com/emails" },
     ],
   },
+  gotify: {
+    label: "Gotify",
+    fields: [
+      { key: "url", label: "Gotify 服务地址", type: "url", required: true, placeholder: "https://gotify.example.com" },
+      { key: "token", label: "App Token", type: "secret", required: true, placeholder: "Gotify 应用 Token" },
+      { key: "priority", label: "默认优先级（可选）", type: "text", required: false, placeholder: "留空按级别 2/5/8，或填 1-10" },
+    ],
+  },
 };
 
 // ---------------- Channel Senders ----------------
@@ -341,6 +349,30 @@ async function sendEmail(cfg, msg) {
   return r.ok ? "OK" : `HTTP ${r.status} ${txt.slice(0, 80)}`;
 }
 
+async function sendGotify(cfg, msg) {
+  if (!cfg.url || !cfg.token) return "缺少 Gotify 地址或 App Token";
+  const base = cfg.url.replace(/\/+$/, "").replace(/\/message$/, "");
+  const src = SOURCE_NAMES[msg.source] || msg.source;
+  const levelPriority = msg.level === "error" ? 8 : msg.level === "warn" ? 5 : 2;
+  const priority = cfg.priority ? Number(cfg.priority) || levelPriority : levelPriority;
+  const message = [msg.text, msg.url ? `🔗 ${msg.url}` : ""].filter(Boolean).join("\n") || msg.title;
+
+  const r = await fetchWithRetry(`${base}/message`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-gotify-key": cfg.token,
+    },
+    body: JSON.stringify({
+      title: `[${src}] ${msg.title}`.slice(0, 120),
+      message: message.slice(0, 4096),
+      priority,
+    }),
+  });
+  const txt = await r.text();
+  return r.ok ? "OK" : `HTTP ${r.status} ${txt.slice(0, 80)}`;
+}
+
 const SENDERS = {
   feishu: sendFeishu,
   wecom_bot: sendWecomBot,
@@ -349,6 +381,7 @@ const SENDERS = {
   qq_bot: sendQQBot,
   wechat_test: sendWechatTest,
   email: sendEmail,
+  gotify: sendGotify,
 };
 
 // ---------------- Env Fallback & DB Channels ----------------
@@ -375,6 +408,9 @@ function getEnvFallbackTargets(env) {
   }
   if (env.EMAIL_API_KEY && env.EMAIL_FROM && env.EMAIL_TO) {
     list.push({ type: "email", name: "邮箱(Env)", cfg: { api_key: env.EMAIL_API_KEY, from: env.EMAIL_FROM, to: env.EMAIL_TO, api_url: env.EMAIL_API_URL } });
+  }
+  if (env.GOTIFY_URL && env.GOTIFY_TOKEN) {
+    list.push({ type: "gotify", name: "Gotify(Env)", cfg: { url: env.GOTIFY_URL, token: env.GOTIFY_TOKEN } });
   }
   return list;
 }
