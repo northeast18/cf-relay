@@ -78,9 +78,10 @@ export const CHANNEL_DEFS = {
     label: "微信个人测试号",
     fields: [
       { key: "appid", label: "AppID", type: "text", required: true, placeholder: "wx..." },
-      { key: "template_id", label: "模板 ID", type: "text", required: true, placeholder: "模板需含 title / source / content / time" },
+      { key: "template_id", label: "模板 ID", type: "text", required: true, placeholder: "可点击下方「自动获取模板」" },
       { key: "openid", label: "接收者 OpenID", type: "text", required: true, placeholder: "关注测试号后的微信号 OpenID" },
       { key: "secret", label: "AppSecret", type: "secret", required: true, placeholder: "测试号 AppSecret" },
+      { key: "template_keys", label: "模板字段（自动匹配，可留空）", type: "text", required: false, placeholder: "如 title,source,content,time" },
     ],
   },
   email: {
@@ -208,6 +209,80 @@ async function sendQQBot(cfg, msg) {
   return d.status === "ok" || d.retcode === 0 ? "OK" : `ret ${d.retcode}: ${d.message || d.wording || ""}`.slice(0, 80);
 }
 
+export function extractTemplateKeys(content) {
+  const keys = [];
+  const re = /\{\{\s*([a-zA-Z0-9_]+)\.DATA\s*\}\}/g;
+  let m;
+  while ((m = re.exec(content || "")) !== null) {
+    if (!keys.includes(m[1])) keys.push(m[1]);
+  }
+  return keys;
+}
+
+export async function fetchWechatTemplates(appid, secret) {
+  if (!appid || !secret) return { ok: false, error: "请先填写 AppID 和 AppSecret" };
+  const cacheKey = `wxtest:${appid}`;
+  try {
+    const token = await getCachedToken(cacheKey, async () => {
+      const u = `https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${encodeURIComponent(appid)}&secret=${encodeURIComponent(secret)}`;
+      const d = await (await fetch(u)).json();
+      if (!d.access_token) throw new Error(`err ${d.errcode}: ${d.errmsg}`);
+      return { token: d.access_token, expiresIn: d.expires_in };
+    });
+    const r = await fetch(`https://api.weixin.qq.com/cgi-bin/template/get_all_private_template?access_token=${encodeURIComponent(token)}`);
+    const d = await r.json();
+    if (d.errcode && d.errcode !== 0) {
+      if (d.errcode === 40001 || d.errcode === 42001) tokenCache.delete(cacheKey);
+      return { ok: false, error: `err ${d.errcode}: ${d.errmsg}` };
+    }
+    const templates = (d.template_list || []).map((t) => ({
+      template_id: t.template_id,
+      title: t.title || "未命名模板",
+      content: t.content || "",
+      keys: extractTemplateKeys(t.content),
+    }));
+    return { ok: true, templates };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+function buildWechatTemplateData(keys, msg) {
+  const timeStr = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 19).replace("T", " ");
+  const src = SOURCE_NAMES[msg.source] || msg.source;
+  const bodyText = (msg.text || msg.title || "").slice(0, 180);
+  const titleText = `[${src}] ${msg.title}`.slice(0, 60);
+
+  if (!keys || !keys.length) {
+    return {
+      title: { value: titleText },
+      source: { value: src },
+      content: { value: bodyText },
+      time: { value: timeStr },
+      first: { value: titleText },
+      keyword1: { value: src },
+      keyword2: { value: bodyText },
+      keyword3: { value: timeStr },
+      remark: { value: msg.url || "来自 cf-relay 通知汇总台" },
+    };
+  }
+
+  const data = {};
+  const fallbackPool = [titleText, src, bodyText, timeStr, msg.url || "来自 cf-relay"];
+  keys.forEach((k, idx) => {
+    const lk = k.toLowerCase();
+    let val;
+    if (lk === "first" || lk.includes("title") || lk === "thing1") val = titleText;
+    else if (lk.includes("source") || lk === "keyword1") val = src;
+    else if (lk.includes("content") || lk.includes("msg") || lk.includes("detail") || lk === "keyword2" || lk === "thing2") val = bodyText;
+    else if (lk.includes("time") || lk.includes("date") || lk === "keyword3") val = timeStr;
+    else if (lk === "remark") val = msg.url || bodyText;
+    else val = fallbackPool[idx % fallbackPool.length];
+    data[k] = { value: String(val).slice(0, 180) };
+  });
+  return data;
+}
+
 async function sendWechatTest(cfg, msg) {
   if (!cfg.appid || !cfg.secret || !cfg.template_id || !cfg.openid) return "缺少微信测试号参数";
   const cacheKey = `wxtest:${cfg.appid}`;
@@ -218,18 +293,28 @@ async function sendWechatTest(cfg, msg) {
     return { token: d.access_token, expiresIn: d.expires_in };
   });
 
-  const timeStr = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 19).replace("T", " ");
-  const src = SOURCE_NAMES[msg.source] || msg.source;
+  let keys = splitCsv(cfg.template_keys);
+  if (!keys.length) {
+    // Auto-discover template keys once and cache in isolate
+    const tplCacheKey = `wxtpl:${cfg.appid}:${cfg.template_id}`;
+    const cached = tokenCache.get(tplCacheKey);
+    if (cached && cached.exp > Date.now()) {
+      keys = cached.token;
+    } else {
+      const res = await fetchWechatTemplates(cfg.appid, cfg.secret);
+      const hit = res.ok && res.templates.find((t) => t.template_id === cfg.template_id);
+      if (hit?.keys?.length) {
+        keys = hit.keys;
+        tokenCache.set(tplCacheKey, { token: keys, exp: Date.now() + 3600_000 });
+      }
+    }
+  }
+
   const payload = {
     touser: cfg.openid,
     template_id: cfg.template_id,
     url: msg.url || undefined,
-    data: {
-      title: { value: msg.title.slice(0, 60) },
-      source: { value: src },
-      content: { value: (msg.text || msg.title).slice(0, 180) },
-      time: { value: timeStr },
-    },
+    data: buildWechatTemplateData(keys, msg),
   };
   const r = await fetchWithRetry(
     `https://api.weixin.qq.com/cgi-bin/message/template/send?access_token=${encodeURIComponent(token)}`,

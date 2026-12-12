@@ -1,6 +1,6 @@
 import { same, splitCsv, verifyGithub, verifyInbound } from "./src/crypto.js";
 import { safeJsonParse, parseGithubEvent, parseCustomEvent, formatEventText } from "./src/sources.js";
-import { CHANNEL_DEFS, dispatchToChannels, listDbChannels, testChannelById } from "./src/channels.js";
+import { CHANNEL_DEFS, dispatchToChannels, listDbChannels, testChannelById, fetchWechatTemplates } from "./src/channels.js";
 import { loginPage, dashboardPage } from "./src/ui.js";
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB (GitHub push/workflow payloads can exceed 64 KB)
@@ -270,6 +270,18 @@ export default {
       const ev = { kind: "测试", level: "info", title: "单渠道连通性测试", text: "收到这条消息说明该渠道配置正常。" };
       const formatted = formatEventText("test", ev);
       const r = await testChannelById(env, Number(chTestMatch[1]), { source: "test", ...ev, formatted });
+      return json(r, r.ok ? 200 : 400);
+    }
+
+    if (pathname === "/api/wechat/templates" && req.method === "POST") {
+      const body = await req.json().catch(() => ({}));
+      const appid = String(body.appid || "").trim();
+      let secret = String(body.secret || "").trim();
+      if (!secret && body.channelId) {
+        const existing = await env.DB.prepare("SELECT secrets FROM channels WHERE id=?").bind(Number(body.channelId)).first();
+        if (existing) secret = JSON.parse(existing.secrets || "{}").secret || "";
+      }
+      const r = await fetchWechatTemplates(appid, secret);
       return json(r, r.ok ? 200 : 400);
     }
 

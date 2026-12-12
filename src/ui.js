@@ -205,6 +205,13 @@ export async function dashboardPage(env, url) {
         <hr class="hr">
         <div id="chParamTitle" style="font-size:14px;font-weight:700;margin-bottom:8px">参数</div>
         <div class="param-grid" id="chParams"></div>
+        <div id="wxTplHelper" style="display:none;margin-top:12px;padding:10px 12px;background:#eef2ff;border-radius:10px">
+          <div class="between">
+            <span class="s" style="color:#312e81">填写 AppID 与 AppSecret 后可自动拉取测试号里的模板并匹配字段：</span>
+            <button type="button" class="sm" onclick="fetchWxTemplates()">🔍 自动获取模板</button>
+          </div>
+          <select id="wxTplSelect" style="display:none;width:100%;margin-top:8px" onchange="applyWxTemplate()"></select>
+        </div>
         <div class="row" style="justify-content:flex-end;margin-top:20px">
           <button type="button" class="ghost" onclick="closeChModal()">取消</button>
           <button type="submit" id="chSaveBtn">保存渠道</button>
@@ -244,6 +251,11 @@ export async function dashboardPage(env, url) {
       const def = DEFS[type];
       document.getElementById('chParamTitle').textContent = def.label + ' 参数';
       const isEdit = Boolean(document.getElementById('chId').value);
+      const wxHelper = document.getElementById('wxTplHelper');
+      const wxSel = document.getElementById('wxTplSelect');
+      wxHelper.style.display = type === 'wechat_test' ? 'block' : 'none';
+      wxSel.style.display = 'none';
+      wxSel.innerHTML = '';
       document.getElementById('chParams').innerHTML = def.fields.map(f => {
         const val = existing?.config?.[f.key] || '';
         const hasSec = Boolean(existing?.secretFlags?.[f.key]);
@@ -346,6 +358,40 @@ export async function dashboardPage(env, url) {
       const res = await fetch('/api/channels/' + id + '/test', { method: 'POST' });
       const d = await res.json();
       toast(d.ok ? '测试成功：OK' : '测试失败：' + (d.result || '未知错误'));
+    }
+
+    window._wxTpls = [];
+    async function fetchWxTemplates() {
+      const appid = (document.getElementById('pf_appid')?.value || '').trim();
+      const secret = (document.getElementById('pf_secret')?.value || '').trim();
+      const channelId = document.getElementById('chId').value;
+      if (!appid) { toast('请先填写 AppID'); return; }
+      toast('正在从微信拉取模板…');
+      const res = await fetch('/api/wechat/templates', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ appid, secret, channelId: channelId || null }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.ok) { toast('拉取失败：' + (d.error || '请检查 AppID/AppSecret')); return; }
+      window._wxTpls = d.templates || [];
+      if (!window._wxTpls.length) { toast('测试号后台暂无模板，请先在微信测试号页面新增一个模板'); return; }
+      const sel = document.getElementById('wxTplSelect');
+      sel.innerHTML = window._wxTpls.map((t, i) => '<option value="' + i + '">' + t.title + ' (' + t.template_id.slice(0, 12) + '…) · 字段: ' + (t.keys.join(',') || '默认') + '</option>').join('');
+      sel.style.display = 'block';
+      sel.value = '0';
+      applyWxTemplate();
+      toast('已拉取 ' + window._wxTpls.length + ' 个模板并自动填入第 1 个');
+    }
+
+    function applyWxTemplate() {
+      const idx = Number(document.getElementById('wxTplSelect').value || 0);
+      const t = window._wxTpls[idx];
+      if (!t) return;
+      const idEl = document.getElementById('pf_template_id');
+      const keysEl = document.getElementById('pf_template_keys');
+      if (idEl) idEl.value = t.template_id;
+      if (keysEl) keysEl.value = (t.keys || []).join(',');
     }
   </script>`;
 
