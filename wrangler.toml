@@ -12,9 +12,9 @@ binding = "DB"
 database_name = "tangent-relay"
 database_id = "6d24fbb7-129e-4d54-8c7c-2ffdef3c4226"
 
-# 每天凌晨 3 点（UTC）自动清理超过 RETENTION_DAYS 天的历史记录
-[triggers]
-crons = ["0 3 * * *"]
+# 如账户还有 Cron 额度且需要定时清理，可取消下方注释（免费版每账户限 5 个 Cron；不开启也会在请求时按概率自动清理）
+# [triggers]
+# crons = ["0 3 * * *"]
 
 [vars]
 SOURCES = "github,website,server,docker"

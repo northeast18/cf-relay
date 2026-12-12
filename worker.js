@@ -87,14 +87,23 @@ async function handleInbound(req, url, env, ctx, source) {
 
   const msg = { source, ...ev, formatted };
   ctx.waitUntil(
-    dispatchToChannels(env, msg).then(({ allOk, summary }) =>
-      env.DB.prepare("UPDATE events SET status=?, push=? WHERE id=?")
-        .bind(allOk ? "sent" : "partial", summary, rowId)
-        .run()
-    )
+    dispatchToChannels(env, msg)
+      .then(({ allOk, summary }) =>
+        env.DB.prepare("UPDATE events SET status=?, push=? WHERE id=?")
+          .bind(allOk ? "sent" : "partial", summary, rowId)
+          .run()
+      )
+      .then(() => maybePruneOldEvents(env))
   );
 
   return json({ ok: true, forwarded: formatted });
+}
+
+async function maybePruneOldEvents(env) {
+  if (Math.random() > 0.02) return;
+  const days = Math.max(Number(env.RETENTION_DAYS || 30), 1);
+  const cutoff = Date.now() - days * 864e5;
+  await env.DB.prepare("DELETE FROM events WHERE ts < ?").bind(cutoff).run();
 }
 
 export default {
